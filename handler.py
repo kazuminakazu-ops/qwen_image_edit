@@ -12,6 +12,7 @@ import binascii # Base64 에러 처리를 위해 import
 import subprocess
 import time
 import copy
+import shutil
 
 
 # 로깅 설정
@@ -209,6 +210,25 @@ def save_base64_to_file(base64_data, temp_dir, output_filename):
         raise Exception(f"Base64 디코딩 실패: {e}")
 
 # ------------------------------
+# 入力画像を ComfyUI の input フォルダへ配置
+# ------------------------------
+_INPUT_DIR = os.getenv("COMFYUI_INPUT_DIR", "/ComfyUI/input")
+
+
+def to_input_ref(path, task_id):
+    """ LoadImage に渡す参照を返す。新しい ComfyUI は input フォルダ外の画像を
+        検証で拒否する (Invalid image file) ため、ファイルを
+        /ComfyUI/input/<task_id>/ へコピーし、input フォルダからの
+        相対パス ("<task_id>/<ファイル名>") を返す。 """
+    dest_dir = os.path.join(_INPUT_DIR, task_id)
+    os.makedirs(dest_dir, exist_ok=True)
+    dest = os.path.join(dest_dir, os.path.basename(path))
+    if os.path.abspath(path) != os.path.abspath(dest):
+        shutil.copyfile(path, dest)
+    return f"{task_id}/{os.path.basename(path)}"
+
+
+# ------------------------------
 # LoRA サポート (任意入力 "loras")
 # ------------------------------
 _LORA_DIR = os.getenv("COMFYUI_LORA_DIR", "/ComfyUI/models/loras")
@@ -313,11 +333,11 @@ def handler(job):
     prompt = load_workflow(workflow_path)
 
     # 노드 번호는 각 워크플로우 JSON과 동일하게 사용
-    prompt[_NODE_IMAGE_1]["inputs"]["image"] = image_paths[0]
+    prompt[_NODE_IMAGE_1]["inputs"]["image"] = to_input_ref(image_paths[0], task_id)
     if num_images >= 2:
-        prompt[_NODE_IMAGE_2]["inputs"]["image"] = image_paths[1]
+        prompt[_NODE_IMAGE_2]["inputs"]["image"] = to_input_ref(image_paths[1], task_id)
     if num_images >= 3:
-        prompt[_NODE_IMAGE_3]["inputs"]["image"] = image_paths[2]
+        prompt[_NODE_IMAGE_3]["inputs"]["image"] = to_input_ref(image_paths[2], task_id)
 
     prompt[_NODE_PROMPT]["inputs"]["prompt"] = job_input.get("prompt", "")
     if _NODE_SEED in prompt and "seed" in job_input:
