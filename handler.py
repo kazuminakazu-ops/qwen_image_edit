@@ -11,6 +11,7 @@ import urllib.parse
 import binascii # Base64 에러 처리를 위해 import
 import subprocess
 import time
+import copy
 
 
 # 로깅 설정
@@ -207,6 +208,68 @@ def save_base64_to_file(base64_data, temp_dir, output_filename):
         logger.error(f"❌ Base64 디코딩 실패: {e}")
         raise Exception(f"Base64 디코딩 실패: {e}")
 
+# ------------------------------
+# LoRA サポート (任意入力 "loras")
+# ------------------------------
+_LORA_DIR = os.getenv("COMFYUI_LORA_DIR", "/ComfyUI/models/loras")
+_NODE_SAMPLING = "66"          # ModelSamplingAuraFlow
+_LORA_NODE_ID_START = 900      # 注入ノード ID: 900, 901, 902
+_MAX_LORAS = 3
+
+
+def resolve_lora_url(url):
+    """ "hf:repo_id/path/file.safetensors" -> "https://huggingface.co/<repo_id>/resolve/main/<path>"
+        それ以外 (https://...) はそのまま返す。 """
+    if isinstance(url, str) and url.startswith("hf:"):
+        parts = url[3:].split("/")
+        if len(parts) < 3:
+            raise ValueError(f"hf: 形式が不正です: {url}")
+        repo_id = "/".join(parts[:2])
+        path = "/".join(parts[2:])
+        return f"https://huggingface.co/{repo_id}/resolve/main/{path}"
+    return url
+
+
+def download_lora(url):
+    """ LoRA を _LORA_DIR にダウンロードし、ファイル名 (basename) を返す。
+        同名ファイルが存在しサイズ>0なら省略 (キャッシュ)。失敗時は URL を含む例外。 """
+    resolved = resolve_lora_url(url)
+    filename = os.path.basename(urllib.parse.urlparse(resolved).path)
+    if not filename:
+        raise ValueError(f"LoRA のファイル名が特定できません: {url}")
+    dest = os.path.join(_LORA_DIR, filename)
+    if os.path.exists(dest) and os.path.getsize(dest) > 0:
+        logger.info(f"✅ LoRA キャッシュ使用: {filename}")
+        return filename
+    os.makedirs(_LORA_DIR, exist_ok=True)
+    result = subprocess.run(["wget", "-O", dest, "--no-verbose", resolved],
+                            capture_output=True, text=True)
+    if result.returncode != 0 or not os.path.exists(dest) or os.path.getsize(dest) == 0:
+        raise Exception(f"LoRA ダウンロード失敗: {url} (resolved: {resolved}): {result.stderr}")
+    logger.info(f"✅ LoRA ダウンロード完了: {url} -> {dest}")
+    return filename
+
+
+def inject_loras(workflow, lora_specs):
+    """ 純関数: ノード66 の inputs.model の接続先 (通常89) の後ろに LoraLoaderModelOnly を
+        900, 901, 902 と直列追加し、66 を最後の注入ノードへ向け替えた新しい dict を返す。
+        lora_specs: [(filename, strength), ...]。空なら無変更のコピー。入力 dict は変更しない。 """
+    wf = copy.deepcopy(workflow)
+    if not lora_specs:
+        return wf
+    prev = wf[_NODE_SAMPLING]["inputs"]["model"]
+    for i, (filename, strength) in enumerate(lora_specs):
+        node_id = str(_LORA_NODE_ID_START + i)
+        wf[node_id] = {
+            "inputs": {"lora_name": filename, "strength_model": strength, "model": prev},
+            "class_type": "LoraLoaderModelOnly",
+            "_meta": {"title": "LoraLoaderModelOnly (user LoRA)"},
+        }
+        prev = [node_id, 0]
+    wf[_NODE_SAMPLING]["inputs"]["model"] = prev
+    return wf
+
+
 def handler(job):
     job_input = job.get("input", {})
 
@@ -263,6 +326,23 @@ def handler(job):
         prompt[_NODE_WIDTH]["inputs"]["value"] = job_input["width"]
     if _NODE_HEIGHT in prompt and "height" in job_input:
         prompt[_NODE_HEIGHT]["inputs"]["value"] = job_input["height"]
+
+    # LoRA (任意): ダウンロードしてワークフローへ注入
+    loras_input = job_input.get("loras") or []
+    if loras_input:
+        if not isinstance(loras_input, list) or len(loras_input) > _MAX_LORAS:
+            return {"error": f"loras は最大{_MAX_LORAS}件までの配列で指定してください"}
+        try:
+            lora_specs = []
+            for entry in loras_input:
+                url = entry.get("url")
+                if not url:
+                    return {"error": f"loras の各要素には url が必要です: {entry}"}
+                strength = float(entry.get("strength", 1.0))
+                lora_specs.append((download_lora(url), strength))
+        except Exception as e:
+            return {"error": f"LoRA の準備に失敗しました: {e}"}
+        prompt = inject_loras(prompt, lora_specs)
 
     ws_url = f"ws://{server_address}:8188/ws?clientId={client_id}"
     logger.info(f"Connecting to WebSocket: {ws_url}")
