@@ -13,6 +13,7 @@ import subprocess
 import time
 import copy
 import shutil
+import io
 
 
 # 로깅 설정
@@ -130,6 +131,64 @@ def get_images(ws, prompt):
         output_images[node_id] = images_output
 
     return output_images
+
+def fetch_images(prompt):
+    """ ComfyUI へ接続し、ワークフローを1回実行して出力画像 dict を返す。 """
+    ws_url = f"ws://{server_address}:8188/ws?clientId={client_id}"
+    logger.info(f"Connecting to WebSocket: {ws_url}")
+    http_url = f"http://{server_address}:8188/"
+    logger.info(f"Checking HTTP connection to: {http_url}")
+    max_http_attempts = 180
+    for http_attempt in range(max_http_attempts):
+        try:
+            response = urllib.request.urlopen(http_url, timeout=5)
+            logger.info(f"HTTP 연결 성공 (시도 {http_attempt+1})")
+            break
+        except Exception as e:
+            logger.warning(f"HTTP 연결 실패 (시도 {http_attempt+1}/{max_http_attempts}): {e}")
+            if http_attempt == max_http_attempts - 1:
+                raise Exception("ComfyUI 서버에 연결할 수 없습니다. 서버가 실행 중인지 확인하세요.")
+            time.sleep(1)
+    ws = websocket.WebSocket()
+    max_attempts = int(180/5)  # 3분 (1초에 한 번씩 시도)
+    for attempt in range(max_attempts):
+        try:
+            ws.connect(ws_url)
+            logger.info(f"웹소켓 연결 성공 (시도 {attempt+1})")
+            break
+        except Exception as e:
+            logger.warning(f"웹소켓 연결 실패 (시도 {attempt+1}/{max_attempts}): {e}")
+            if attempt == max_attempts - 1:
+                raise Exception("웹소켓 연결 시간 초과 (3분)")
+            time.sleep(5)
+    try:
+        return get_images(ws, prompt)
+    finally:
+        ws.close()
+
+
+def _first_image(images):
+    """ get_images の結果から最初の base64 画像を取り出す。無ければ None。 """
+    if not images:
+        return None
+    for node_id in images:
+        if images[node_id]:
+            return images[node_id][0]
+    return None
+
+
+def _is_blank_image(image_b64):
+    """ base64 画像が実質真っ黒（全面ほぼ無地）なら True。
+        数値異常 (NaN) で潰れた出力を検出するためのガード。判定できない場合は False。 """
+    try:
+        from PIL import Image, ImageStat
+        raw = base64.b64decode(image_b64)
+        img = Image.open(io.BytesIO(raw)).convert("L")
+        stat = ImageStat.Stat(img)
+        return stat.mean[0] < 5 and stat.stddev[0] < 1.0
+    except Exception:
+        return False
+
 
 def load_workflow(workflow_path):
     with open(workflow_path, 'r') as file:
@@ -364,52 +423,24 @@ def handler(job):
             return {"error": f"LoRA の準備に失敗しました: {e}"}
         prompt = inject_loras(prompt, lora_specs)
 
-    ws_url = f"ws://{server_address}:8188/ws?clientId={client_id}"
-    logger.info(f"Connecting to WebSocket: {ws_url}")
-    
-    # 먼저 HTTP 연결이 가능한지 확인
-    http_url = f"http://{server_address}:8188/"
-    logger.info(f"Checking HTTP connection to: {http_url}")
-    
-    # HTTP 연결 확인 (최대 1분)
-    max_http_attempts = 180
-    for http_attempt in range(max_http_attempts):
-        try:
-            import urllib.request
-            response = urllib.request.urlopen(http_url, timeout=5)
-            logger.info(f"HTTP 연결 성공 (시도 {http_attempt+1})")
-            break
-        except Exception as e:
-            logger.warning(f"HTTP 연결 실패 (시도 {http_attempt+1}/{max_http_attempts}): {e}")
-            if http_attempt == max_http_attempts - 1:
-                raise Exception("ComfyUI 서버에 연결할 수 없습니다. 서버가 실행 중인지 확인하세요.")
-            time.sleep(1)
-    
-    ws = websocket.WebSocket()
-    # 웹소켓 연결 시도 (최대 3분)
-    max_attempts = int(180/5)  # 3분 (1초에 한 번씩 시도)
-    for attempt in range(max_attempts):
-        try:
-            ws.connect(ws_url)
-            logger.info(f"웹소켓 연결 성공 (시도 {attempt+1})")
-            break
-        except Exception as e:
-            logger.warning(f"웹소켓 연결 실패 (시도 {attempt+1}/{max_attempts}): {e}")
-            if attempt == max_attempts - 1:
-                raise Exception("웹소켓 연결 시간 초과 (3분)")
-            time.sleep(5)
-    images = get_images(ws, prompt)
-    ws.close()
+    images = fetch_images(prompt)
+    result = _first_image(images)
 
-    # 이미지가 없는 경우 처리
-    if not images:
+    # 真っ黒な結果（数値異常で潰れた出力）は seed を変えて1回だけ自動リトライする
+    if result is not None and _is_blank_image(result):
+        logger.warning("⚠️ Blank (black) result detected; retrying once with a different seed")
+        if _NODE_SEED in prompt:
+            try:
+                prompt[_NODE_SEED]["inputs"]["seed"] = int(prompt[_NODE_SEED]["inputs"].get("seed", 0)) + 1
+            except Exception:
+                pass
+        images = fetch_images(prompt)
+        result = _first_image(images)
+        if result is not None and _is_blank_image(result):
+            return {"error": "Generated image was blank (numeric failure in the worker). Please retry."}
+
+    if result is None:
         return {"error": "이미지를 생성할 수 없습니다."}
-    
-    # 첫 번째 이미지 반환
-    for node_id in images:
-        if images[node_id]:
-            return {"image": images[node_id][0]}
-    
-    return {"error": "이미지를 찾을 수 없습니다."}
+    return {"image": result}
 
 runpod.serverless.start({"handler": handler})

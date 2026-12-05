@@ -62,8 +62,10 @@ fi
 echo "Using CUDA device: $CUDA_VISIBLE_DEVICES"
 
 # Start ComfyUI in the background
+# NOTE: --use-sage-attention は付けない。Qwen-Image fp8 では SageAttention の
+# カーネルが GPU によって NaN を出し、出力が真っ黒になる事例が確認されているため。
 echo "Starting ComfyUI in the background..."
-python /ComfyUI/main.py --listen --use-sage-attention &
+python /ComfyUI/main.py --listen &
 
 # Wait for ComfyUI to be ready
 echo "Waiting for ComfyUI to be ready..."
